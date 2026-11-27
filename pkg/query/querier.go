@@ -414,7 +414,8 @@ func (q *querier) selectFn(ctx context.Context, hints *storage.SelectHints, ms .
 	// TODO(bwplotka): Move to deduplication on chunk level inside promSeriesSet, similar to what we have in dedup.NewDedupChunkMerger().
 	// This however require big refactor, caring about correct AggrChunk to iterator conversion and counter reset apply.
 	// For now we apply simple logic that splits potential overlapping chunks into separate replica series, so we can split the work.
-	set := NewPromSeriesSet(
+	// A split series may chain chunks of different replicas, so counter resets must not be applied across its chunk boundaries.
+	set := NewReplicaPromSeriesSet(
 		dedup.NewOverlapSplit(newStoreSeriesSet(resp.seriesSet)),
 		q.mint,
 		q.maxt,

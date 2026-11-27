@@ -25,6 +25,8 @@ type promSeriesSet struct {
 	aggrs      []storepb.Aggr
 
 	warns annotations.Annotations
+
+	replicaChunks bool
 }
 
 // NewPromSeriesSet constructs a promSeriesSet.
@@ -38,6 +40,20 @@ func NewPromSeriesSet(seriesSet storepb.SeriesSet, mint, maxt int64, aggrs []sto
 	}
 }
 
+// NewReplicaPromSeriesSet is NewPromSeriesSet for the deduplication path (dedup.NewOverlapSplit output): a series'
+// chunks may come from different HA replicas, so counter resets are not applied across chunk boundaries. It is used
+// for every series there, with or without an HA pair: the querier cannot tell which replica a chunk came from.
+func NewReplicaPromSeriesSet(seriesSet storepb.SeriesSet, mint, maxt int64, aggrs []storepb.Aggr, warns annotations.Annotations) storage.SeriesSet {
+	return &promSeriesSet{
+		set:           seriesSet,
+		mint:          mint,
+		maxt:          maxt,
+		aggrs:         aggrs,
+		warns:         warns,
+		replicaChunks: true,
+	}
+}
+
 func (s *promSeriesSet) Next() bool {
 	return s.set.Next()
 }
@@ -48,7 +64,9 @@ func (s *promSeriesSet) At() storage.Series {
 	}
 
 	currLset, currChunks := s.set.At()
-	return newChunkSeries(currLset, currChunks, s.mint, s.maxt, s.aggrs)
+	cs := newChunkSeries(currLset, currChunks, s.mint, s.maxt, s.aggrs)
+	cs.replicaChunks = s.replicaChunks
+	return cs
 }
 
 func (s *promSeriesSet) Err() error {
@@ -92,6 +110,9 @@ type chunkSeries struct {
 	chunks     []storepb.AggrChunk
 	mint, maxt int64
 	aggrs      []storepb.Aggr
+
+	// replicaChunks is set when chunks may come from different HA replicas of the series.
+	replicaChunks bool
 }
 
 // newChunkSeries allows to iterate over samples for each sorted and non-overlapped chunks.
@@ -136,7 +157,14 @@ func (s *chunkSeries) Iterator(_ chunkenc.Iterator) chunkenc.Iterator {
 				its = append(its, getFirstIterator(c.Counter, c.Raw))
 			}
 			// TODO(bwplotka): This breaks resets function. See https://github.com/thanos-io/thanos/issues/3644
-			sit = downsample.NewApplyCounterResetsIterator(its...)
+			if s.replicaChunks {
+				// A lower value at a boundary between chunks of different replicas is not a reset. Raw and downsampled
+				// alike: consecutive chunks of one replica meet at adjacent raw samples (a counter aggregate starts with
+				// the first raw value and ends with the last one), so a real reset on the boundary loses little.
+				sit = downsample.NewReplicaApplyCounterResetsIterator(its...)
+			} else {
+				sit = downsample.NewApplyCounterResetsIterator(its...)
+			}
 		default:
 			return errSeriesIterator{err: errors.Errorf("unexpected result aggregate type %v", s.aggrs)}
 		}
