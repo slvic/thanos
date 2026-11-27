@@ -9,6 +9,7 @@ import (
 	"github.com/efficientgo/core/testutil"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/stretchr/testify/require"
@@ -502,4 +503,42 @@ func TestChunkSeriesIterator_XOR2(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestPromSeriesSet_ReplicaChunks: on the deduplication path (dedup.NewOverlapSplit output) a series may chain chunks
+// of different HA replicas, and a lower first value of a chunk is not a counter reset there
+// (https://github.com/thanos-io/thanos/issues/7623). Without deduplication the chunks are one replica's and the
+// counter reset is applied as before.
+func TestPromSeriesSet_ReplicaChunks(t *testing.T) {
+	lset := labels.FromStrings("__name__", "requests_total")
+	// Replica a's chunk followed by replica b's: b lags a by one at the boundary.
+	series := storeSeriesResponse(t, lset,
+		[]sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 102}},
+		[]sample{{t: 3010, v: 101}, {t: 4010, v: 102}, {t: 5010, v: 103}},
+	).GetSeries()
+	aggrs := []storepb.Aggr{storepb.Aggr_COUNTER}
+
+	for _, tcase := range []struct {
+		name     string
+		set      storage.SeriesSet
+		expected []sample
+	}{
+		{
+			name:     "NewPromSeriesSet applies the reset at the boundary",
+			set:      NewPromSeriesSet(newStoreSeriesSet([]storepb.Series{*series}), 0, 10000, aggrs, nil),
+			expected: []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 102}, {t: 3010, v: 203}, {t: 4010, v: 204}, {t: 5010, v: 205}},
+		},
+		{
+			name:     "NewReplicaPromSeriesSet takes the boundary as a replica switch",
+			set:      NewReplicaPromSeriesSet(newStoreSeriesSet([]storepb.Series{*series}), 0, 10000, aggrs, nil),
+			expected: []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 102}, {t: 3010, v: 102}, {t: 4010, v: 103}, {t: 5010, v: 104}},
+		},
+	} {
+		t.Run(tcase.name, func(t *testing.T) {
+			testutil.Assert(t, tcase.set.Next())
+			testutil.Equals(t, tcase.expected, expandSeries(t, tcase.set.At().Iterator(nil)))
+			testutil.Assert(t, !tcase.set.Next())
+			testutil.Ok(t, tcase.set.Err())
+		})
+	}
 }

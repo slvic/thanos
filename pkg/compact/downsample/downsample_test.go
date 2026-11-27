@@ -1985,6 +1985,118 @@ func TestApplyCounterResetsIterator(t *testing.T) {
 
 }
 
+// TestReplicaApplyCounterResetsIterator: chunks of one series chained from different HA replicas by
+// dedup.NewOverlapSplit. A value lower than the previous one at the first sample of a chunk is a replica switch
+// there, not a counter reset (https://github.com/thanos-io/thanos/issues/7623).
+func TestReplicaApplyCounterResetsIterator(t *testing.T) {
+	staleNaN := math.Float64frombits(value.StaleNaN)
+
+	for _, tcase := range []struct {
+		name string
+		// Chunks of the chained series.
+		chunks [][]sample
+		// expected samples of NewApplyCounterResetsIterator and NewReplicaApplyCounterResetsIterator.
+		expected, expectedReplica []sample
+	}{
+		{
+			name: "raw chunks: replica b lags a by one at the boundary, a real reset inside a chunk",
+			chunks: [][]sample{
+				{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 102}}, // Replica a.
+				{{t: 3010, v: 101}, {t: 4010, v: 102}, {t: 5010, v: 103}}, // Replica b: lower at the boundary.
+				{{t: 6000, v: 105}, {t: 7000, v: 3}, {t: 8000, v: 4}},     // Replica a again: the counter restarted at 7000.
+			},
+			expected: []sample{
+				{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 102}, {t: 3010, v: 203}, {t: 4010, v: 204},
+				{t: 5010, v: 205}, {t: 6000, v: 207}, {t: 7000, v: 210}, {t: 8000, v: 211},
+			},
+			expectedReplica: []sample{
+				{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 102}, {t: 3010, v: 102}, {t: 4010, v: 103},
+				{t: 5010, v: 104}, {t: 6000, v: 106}, {t: 7000, v: 109}, {t: 8000, v: 110},
+			},
+		},
+		{
+			name: "counter aggregate chunks: the last raw value is encoded as a sample with the previous timestamp",
+			chunks: [][]sample{
+				{{t: 1000, v: 100}, {t: 2000, v: 102}, {t: 2000, v: 104}}, // Replica a, last raw value 104.
+				{{t: 2010, v: 103}, {t: 3010, v: 105}, {t: 3010, v: 106}}, // Replica b: 103 < 104 at the boundary.
+				{{t: 4000, v: 108}, {t: 5000, v: 2}, {t: 6000, v: 3}},     // Replica a: the counter restarted at 5000.
+			},
+			expected: []sample{
+				{t: 1000, v: 100}, {t: 2000, v: 102}, {t: 2010, v: 205}, {t: 3010, v: 207}, {t: 4000, v: 209},
+				{t: 5000, v: 211}, {t: 6000, v: 212},
+			},
+			expectedReplica: []sample{
+				{t: 1000, v: 100}, {t: 2000, v: 102}, {t: 2010, v: 102}, {t: 3010, v: 104}, {t: 4000, v: 106},
+				{t: 5000, v: 108}, {t: 6000, v: 109},
+			},
+		},
+		{
+			name: "stale marker at the start of the next chunk: the first real sample is still the boundary",
+			chunks: [][]sample{
+				{{t: 1000, v: 100}, {t: 2000, v: 101}},
+				{{t: 2010, v: staleNaN}, {t: 3010, v: 100}, {t: 4010, v: 102}},
+			},
+			expected:        []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3010, v: 201}, {t: 4010, v: 203}},
+			expectedReplica: []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3010, v: 101}, {t: 4010, v: 103}},
+		},
+		{
+			name: "a real reset exactly at the chunk boundary: only the value the counter restarted from is lost",
+			chunks: [][]sample{
+				{{t: 1000, v: 100}, {t: 2000, v: 101}},
+				{{t: 3000, v: 5}, {t: 4000, v: 6}},
+			},
+			expected:        []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 106}, {t: 4000, v: 107}},
+			expectedReplica: []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 101}, {t: 4000, v: 102}},
+		},
+		{
+			name: "overlapping chunks: the overlap is skipped, a sample at the last timestamp only sets the last value",
+			chunks: [][]sample{
+				{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 102}},
+				{{t: 2000, v: 100}, {t: 3000, v: 101}, {t: 4000, v: 101}, {t: 5000, v: 103}},
+			},
+			expected:        []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 102}, {t: 4000, v: 102}, {t: 5000, v: 104}},
+			expectedReplica: []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 102}, {t: 4000, v: 102}, {t: 5000, v: 104}},
+		},
+		{
+			name: "no decrease at the boundaries: both iterators agree",
+			chunks: [][]sample{
+				{{t: 1000, v: 100}, {t: 2000, v: 101}},
+				{{t: 3000, v: 101}, {t: 4000, v: 103}},
+				{{t: 5000, v: 1}, {t: 6000, v: 2}, {t: 7000, v: 1}},
+			},
+			expected:        []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 101}, {t: 4000, v: 103}, {t: 5000, v: 104}, {t: 6000, v: 105}, {t: 7000, v: 106}},
+			expectedReplica: []sample{{t: 1000, v: 100}, {t: 2000, v: 101}, {t: 3000, v: 101}, {t: 4000, v: 103}, {t: 5000, v: 103}, {t: 6000, v: 104}, {t: 7000, v: 105}},
+		},
+	} {
+		t.Run(tcase.name, func(t *testing.T) {
+			for _, it := range []struct {
+				name     string
+				newIt    func(chks ...chunkenc.Iterator) *ApplyCounterResetsSeriesIterator
+				expected []sample
+			}{
+				{name: "ApplyCounterResets", newIt: NewApplyCounterResetsIterator, expected: tcase.expected},
+				{name: "ReplicaApplyCounterResets", newIt: NewReplicaApplyCounterResetsIterator, expected: tcase.expectedReplica},
+			} {
+				t.Run(it.name, func(t *testing.T) {
+					var its []chunkenc.Iterator
+					for _, c := range tcase.chunks {
+						its = append(its, newSampleIterator(c))
+					}
+					x := it.newIt(its...)
+
+					var res []sample
+					for x.Next() != chunkenc.ValNone {
+						t, v := x.At()
+						res = append(res, sample{t: t, v: v})
+					}
+					testutil.Ok(t, x.Err())
+					testutil.Equals(t, it.expected, res)
+				})
+			}
+		})
+	}
+}
+
 func TestApplyCounterResetsIteratorHistograms(t *testing.T) {
 	const lenChunks, lenChunk = 4, 10
 

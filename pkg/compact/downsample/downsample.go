@@ -1134,10 +1134,25 @@ type ApplyCounterResetsSeriesIterator struct {
 	lastV       float64 // Value of the last sample.
 	totalV      float64 // Total counter state since beginning of series.
 	lastValType chunkenc.ValueType
+
+	replicaChunks bool // Chunks may come from different HA replicas, see NewReplicaApplyCounterResetsIterator.
+	chunkStart    bool // The first sample of a chunk after the first one is not taken yet.
 }
 
 func NewApplyCounterResetsIterator(chks ...chunkenc.Iterator) *ApplyCounterResetsSeriesIterator {
 	return &ApplyCounterResetsSeriesIterator{chks: chks}
+}
+
+// NewReplicaApplyCounterResetsIterator is NewApplyCounterResetsIterator for chunks (raw or counter aggregates) that
+// may come from different HA replicas of the same series, as dedup.NewOverlapSplit puts them together. Replicas
+// scrape at slightly different moments, so the first value of a chunk can be a bit lower than the last value of the
+// previous chunk taken from another replica. That is not a counter reset: counting it as one adds the whole counter
+// value to the series, and rate() over the boundary jumps by orders of magnitude
+// (https://github.com/thanos-io/thanos/issues/7623). At a chunk boundary a lower value is taken the way dedup takes
+// a replica switch (see dedup.counterErrAdjustSeriesIterator): the counter does not go down. Resets inside a chunk
+// are applied as usual; a real reset that falls exactly on a boundary loses only the value it restarted from.
+func NewReplicaApplyCounterResetsIterator(chks ...chunkenc.Iterator) *ApplyCounterResetsSeriesIterator {
+	return &ApplyCounterResetsSeriesIterator{chks: chks, replicaChunks: true}
 }
 
 // TODO(rabenhorst): Native histogram support needs to be added, float type is hardcoded.
@@ -1149,6 +1164,7 @@ func (it *ApplyCounterResetsSeriesIterator) Next() chunkenc.ValueType {
 		it.lastValType = it.chks[it.i].Next()
 		if it.lastValType == chunkenc.ValNone {
 			it.i++
+			it.chunkStart = true
 			// While iterators are ordered, they are not generally guaranteed to be
 			// non-overlapping. Ensure that the series does not go back in time by seeking at least
 			// to the next timestamp.
@@ -1175,9 +1191,10 @@ func (it *ApplyCounterResetsSeriesIterator) Next() chunkenc.ValueType {
 		if t > it.lastT {
 			if v >= it.lastV {
 				it.totalV += v - it.lastV
-			} else {
+			} else if !it.replicaChunks || !it.chunkStart {
 				it.totalV += v
 			}
+			it.chunkStart = false
 			it.lastT, it.lastV = t, v
 			it.total++
 			return chunkenc.ValFloat
