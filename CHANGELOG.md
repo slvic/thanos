@@ -23,6 +23,7 @@ We use *breaking :warning:* to mark changes that are not backward compatible (re
 
 ### Fixed
 
+- [#9034](https://github.com/thanos-io/thanos/issues/9034): Query: Do not lift the first sample of a deduplicated counter to the other replica's first value. When the other replica's first sample came later, the lift made a flat spot at the start of the range, so `rate()` dropped in the first points of every range query and query-frontend split.
 - [#7623](https://github.com/thanos-io/thanos/issues/7623): Query: Do not apply counter resets across chunk boundaries on the deduplication path. The overlap split can chain chunks of different HA replicas into one series, and a replica that lags by a few counts at the boundary was taken for a counter reset, so `rate()`, `increase()` and `irate()` spiked by orders of magnitude.
 - [#9172](https://github.com/thanos-io/thanos/pull/9172): Query: Fix `Seek(t <= 0)` before the first `Next()` on `chunkSeriesIterator`, `lazyChunkSeriesIterator`, and `histogramResetDetector` returning `ValNone` prematurely when the underlying iterator initializes `t=0`.
 - *: Update `github.com/go-jose/go-jose/v4` to v4.1.9 to fix [CVE-2026-116587](https://github.com/go-jose/go-jose/security/advisories/GHSA-mgcc-cww5-fp2q), [CVE-2026-116586](https://github.com/go-jose/go-jose/security/advisories/GHSA-vvm8-gf78-28g4) and [CVE-2026-116585](https://github.com/go-jose/go-jose/security/advisories/GHSA-4w3g-jfj2-cw2q): excess CPU when parsing JWKs with crafted RSA keys, and panics in JSON parsing and CBC-HMAC processing.

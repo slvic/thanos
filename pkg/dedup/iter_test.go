@@ -849,6 +849,20 @@ func TestDedupSeriesIterator(t *testing.T) {
 	}
 }
 
+// TestDedupSeriesIterator_FirstSampleNotAdjusted: the first sample returned is not a replica switch, so it is not
+// lifted to the other replica's first value, which comes later and is higher.
+func TestDedupSeriesIterator_FirstSampleNotAdjusted(t *testing.T) {
+	a := []sample{{t: 15000, f: 130}, {t: 30000, f: 160}, {t: 45000, f: 190}}
+	b := []sample{{t: 1000, f: 101}, {t: 16000, f: 131}, {t: 31000, f: 161}, {t: 46000, f: 191}}
+
+	it := newDedupSeriesIterator(
+		&counterErrAdjustSeriesIterator{Iterator: newMockedSeriesIterator(a)},
+		&counterErrAdjustSeriesIterator{Iterator: newMockedSeriesIterator(b)},
+	)
+	// b's first sample is picked as is; the initial penalty then lets a in, at its own value.
+	testutil.Equals(t, []sample{{t: 1000, f: 101}, {t: 15000, f: 130}, {t: 30000, f: 160}, {t: 45000, f: 190}}, expandSeries(t, noopAdjustableSeriesIterator{it}))
+}
+
 func TestDedupSeriesIterator_NativeHistograms(t *testing.T) {
 	hs := tsdbutil.GenerateTestHistograms(1)
 

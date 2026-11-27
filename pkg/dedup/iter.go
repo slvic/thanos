@@ -381,6 +381,11 @@ func (it *dedupSeriesIterator) Next() chunkenc.ValueType {
 }
 
 func (it *dedupSeriesIterator) lastFloatVal() (float64, bool) {
+	if it.lastT == math.MinInt64 {
+		// Nothing was returned yet, so there is no last value to adjust the first sample against. Before, if the
+		// other replica's first sample was picked, it was lifted to this replica's first (later) value.
+		return 0, false
+	}
 	if it.useA && it.aval == chunkenc.ValFloat {
 		_, v := it.lastIter.At()
 		return v, true
