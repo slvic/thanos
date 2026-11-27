@@ -346,7 +346,8 @@ func TestDedupSeriesSet_XFunctions(t *testing.T) {
 			},
 		},
 	}
-	expected := []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 9}, {t: 55001, f: 10}, {t: 65001, f: 11}, {t: 90000, f: 14}, {t: 100000, f: 15}}
+	// 80000 fills the gap after replica B ends at 65001 (backfillGaps), 70000 is closer than one interval to it.
+	expected := []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 9}, {t: 55001, f: 10}, {t: 65001, f: 11}, {t: 80000, f: 13}, {t: 90000, f: 14}, {t: 100000, f: 15}}
 
 	// Get the expected result using "rate" (known-working counter function).
 	rateSet := NewSeriesSet(&mockedSeriesSet{series: input}, "rate", AlgorithmPenalty)
@@ -539,8 +540,11 @@ func TestDedupSeriesSet(t *testing.T) {
 			},
 			exp: []series{
 				{
-					lset:    labels.FromStrings("a", "1"),
-					samples: []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 9}, {t: 55001, f: 10}, {t: 65001, f: 11}, {t: 90000, f: 14}, {t: 100000, f: 15}},
+					lset: labels.FromStrings("a", "1"),
+					// 80000 fills the gap after the second series ends at 65001 (backfillGaps); the penalty used to
+					// skip it too, leaving 25s without samples at a 10s scrape interval. 70000 is closer than one
+					// interval to 65001: the end of the current replica's data is not filled denser than its cadence.
+					samples: []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 9}, {t: 55001, f: 10}, {t: 65001, f: 11}, {t: 80000, f: 13}, {t: 90000, f: 14}, {t: 100000, f: 15}},
 				},
 			},
 		},
@@ -564,7 +568,7 @@ func TestDedupSeriesSet(t *testing.T) {
 			exp: []series{
 				{
 					lset:    labels.FromStrings("a", "1"),
-					samples: []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 8.5}, {t: 55001, f: 9.5}, {t: 65001, f: 10.5}, {t: 90000, f: 14}, {t: 100000, f: 15}},
+					samples: []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 8.5}, {t: 55001, f: 9.5}, {t: 65001, f: 10.5}, {t: 80000, f: 13}, {t: 90000, f: 14}, {t: 100000, f: 15}},
 				},
 			},
 		},
@@ -849,6 +853,97 @@ func TestDedupSeriesIterator(t *testing.T) {
 	}
 }
 
+// TestDedupSeriesIterator_BackfillGaps: on the query path a gap of the current replica (it went away) is filled by
+// the other replica from the gap start instead of after the penalty (https://github.com/thanos-io/thanos/issues/981).
+// When the current replica's data ends, the other one is taken no closer than one interval: at the end of a range
+// that is no gap. The compactor's chunk merger keeps the historical behavior.
+func TestDedupSeriesIterator_BackfillGaps(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		a, b []sample
+		// expected samples of the chunk merger (no backfillGaps) and of the query path (backfillGaps).
+		merger, queries []sample
+	}{
+		{
+			name: "replica a has a gap, then replica b ends",
+			a:    []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 60000, f: 1}, {t: 70000, f: 1}, {t: 80000, f: 1}},
+			b:    []sample{{t: 10100, f: 2}, {t: 20100, f: 2}, {t: 30100, f: 2}, {t: 40100, f: 2}, {t: 50100, f: 2}, {t: 60100, f: 2}},
+			// 40100 was skipped by the penalty, 70000 and 80000 after b's end too.
+			merger: []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 50100, f: 2}, {t: 60100, f: 2}},
+			// After b's end a goes on no denser than the interval: 70000 is closer than 10s to 60100.
+			queries: []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40100, f: 2}, {t: 50100, f: 2}, {t: 60100, f: 2}, {t: 80000, f: 1}},
+		},
+		{
+			name: "range end: the current replica's data ends, the other one has a sample closer than an interval",
+			a:    []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40000, f: 1}, {t: 50000, f: 1}},
+			b:    []sample{{t: 13000, f: 2}, {t: 23000, f: 2}, {t: 33000, f: 2}, {t: 43000, f: 2}, {t: 53000, f: 2}},
+			// 53000 is not a gap being filled: at the end of a range both replicas end within one interval.
+			merger:  []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40000, f: 1}, {t: 50000, f: 1}},
+			queries: []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40000, f: 1}, {t: 50000, f: 1}},
+		},
+		{
+			name: "replica a ends for good: replica b takes over from its first sample one interval after",
+			a:    []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40000, f: 1}, {t: 50000, f: 1}},
+			b:    []sample{{t: 13000, f: 2}, {t: 23000, f: 2}, {t: 33000, f: 2}, {t: 43000, f: 2}, {t: 53000, f: 2}, {t: 63000, f: 2}, {t: 73000, f: 2}},
+			// The merger's penalty skips 53000 and 63000.
+			merger:  []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40000, f: 1}, {t: 50000, f: 1}, {t: 73000, f: 2}},
+			queries: []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40000, f: 1}, {t: 50000, f: 1}, {t: 63000, f: 2}, {t: 73000, f: 2}},
+		},
+		{
+			name: "no gaps in the current replica: both paths agree",
+			a:    []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40000, f: 1}},
+			b:    []sample{{t: 15000, f: 2}, {t: 25000, f: 2}, {t: 35000, f: 2}},
+			// The other replica's samples are not taken while the current one goes on.
+			merger:  []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40000, f: 1}},
+			queries: []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40000, f: 1}},
+		},
+		{
+			name: "replica b samples right after a's last one are not taken: no denser than a quarter of the interval",
+			a:    []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}},
+			b:    []sample{{t: 10010, f: 2}, {t: 20010, f: 2}, {t: 30010, f: 2}, {t: 40010, f: 2}, {t: 50010, f: 2}},
+			// 30010 is 10ms after a's last sample, it would double the sampling rate at the switch.
+			merger:  []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 50010, f: 2}},
+			queries: []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 40010, f: 2}, {t: 50010, f: 2}},
+		},
+		{
+			name: "gaps in both replicas in turn",
+			a:    []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 70000, f: 1}, {t: 80000, f: 1}, {t: 90000, f: 1}, {t: 100000, f: 1}},
+			b:    []sample{{t: 12000, f: 2}, {t: 22000, f: 2}, {t: 32000, f: 2}, {t: 42000, f: 2}, {t: 52000, f: 2}, {t: 62000, f: 2}, {t: 102000, f: 2}},
+			// The merger loses 42000 at the start of a's gap, and 70000 and 80000 at the start of b's gap.
+			merger:  []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 52000, f: 2}, {t: 62000, f: 2}, {t: 90000, f: 1}, {t: 100000, f: 1}},
+			queries: []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 42000, f: 2}, {t: 52000, f: 2}, {t: 62000, f: 2}, {t: 70000, f: 1}, {t: 80000, f: 1}, {t: 90000, f: 1}, {t: 100000, f: 1}},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			newIt := func(backfillGaps bool) *dedupSeriesIterator {
+				it := newDedupSeriesIterator(
+					noopAdjustableSeriesIterator{newMockedSeriesIterator(c.a)},
+					noopAdjustableSeriesIterator{newMockedSeriesIterator(c.b)},
+				)
+				it.backfillGaps = backfillGaps
+				return it
+			}
+			testutil.Equals(t, c.merger, expandSeries(t, noopAdjustableSeriesIterator{newIt(false)}))
+			testutil.Equals(t, c.queries, expandSeries(t, noopAdjustableSeriesIterator{newIt(true)}))
+
+			// Seek goes through Next, so it must land on the same samples.
+			for i, exp := range c.queries {
+				for _, target := range []int64{exp.t, exp.t - 1} {
+					if i > 0 && target < c.queries[i-1].t+1 {
+						continue
+					}
+					it := newIt(true)
+					testutil.Equals(t, chunkenc.ValFloat, it.Seek(target), "seek %d", target)
+					ts, v := it.At()
+					testutil.Equals(t, exp, sample{t: ts, f: v}, "seek %d", target)
+				}
+			}
+			it := newIt(true)
+			testutil.Equals(t, chunkenc.ValNone, it.Seek(c.queries[len(c.queries)-1].t+1))
+		})
+	}
+}
+
 // TestDedupSeriesIterator_FirstSampleNotAdjusted: the first sample returned is not a replica switch, so it is not
 // lifted to the other replica's first value, which comes later and is higher.
 func TestDedupSeriesIterator_FirstSampleNotAdjusted(t *testing.T) {
@@ -861,6 +956,73 @@ func TestDedupSeriesIterator_FirstSampleNotAdjusted(t *testing.T) {
 	)
 	// b's first sample is picked as is; the initial penalty then lets a in, at its own value.
 	testutil.Equals(t, []sample{{t: 1000, f: 101}, {t: 15000, f: 130}, {t: 30000, f: 160}, {t: 45000, f: 190}}, expandSeries(t, noopAdjustableSeriesIterator{it}))
+}
+
+// TestDedupSeriesIterator_BackfillGapsCounter: the counter adjustment holds when the other replica fills a gap: the
+// lagging replica is lifted to the last value, and it stays taken after the gap as it would after a penalty switch.
+func TestDedupSeriesIterator_BackfillGapsCounter(t *testing.T) {
+	a := []sample{{t: 10000, f: 100}, {t: 20000, f: 101}, {t: 30000, f: 102}, {t: 60000, f: 105}, {t: 70000, f: 106}}
+	b := []sample{{t: 10100, f: 95}, {t: 20100, f: 96}, {t: 30100, f: 97}, {t: 40100, f: 98}, {t: 50100, f: 99}, {t: 60100, f: 100}, {t: 70100, f: 101}}
+
+	for _, c := range []struct {
+		name         string
+		backfillGaps bool
+		expected     []sample
+	}{
+		{
+			name: "chunk merger: the penalty skips 40100, b is lifted by 3 at 50100",
+			expected: []sample{
+				{t: 10000, f: 100}, {t: 20000, f: 101}, {t: 30000, f: 102}, {t: 50100, f: 102}, {t: 60100, f: 103}, {t: 70100, f: 104},
+			},
+		},
+		{
+			name:         "query path: b fills the gap from 40100 lifted by 4, a's later samples are within b's penalty",
+			backfillGaps: true,
+			expected: []sample{
+				{t: 10000, f: 100}, {t: 20000, f: 101}, {t: 30000, f: 102}, {t: 40100, f: 102}, {t: 50100, f: 103}, {t: 60100, f: 104}, {t: 70100, f: 105},
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			it := newDedupSeriesIterator(
+				&counterErrAdjustSeriesIterator{Iterator: newMockedSeriesIterator(a)},
+				&counterErrAdjustSeriesIterator{Iterator: newMockedSeriesIterator(b)},
+			)
+			it.backfillGaps = c.backfillGaps
+			testutil.Equals(t, c.expected, expandSeries(t, noopAdjustableSeriesIterator{it}))
+		})
+	}
+}
+
+// TestDedupSeriesSet_BackfillGapsThreeReplicas: three replicas go through chained dedup iterators; a gap of the
+// replica being followed is filled by one of the others from its start.
+func TestDedupSeriesSet_BackfillGapsThreeReplicas(t *testing.T) {
+	input := []series{
+		{
+			lset:    labels.FromStrings("a", "1"),
+			samples: []sample{{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 80000, f: 1}, {t: 90000, f: 1}},
+		},
+		{
+			lset:    labels.FromStrings("a", "1"),
+			samples: []sample{{t: 12000, f: 2}, {t: 22000, f: 2}, {t: 32000, f: 2}, {t: 42000, f: 2}, {t: 82000, f: 2}, {t: 92000, f: 2}},
+		},
+		{
+			lset:    labels.FromStrings("a", "1"),
+			samples: []sample{{t: 14000, f: 3}, {t: 24000, f: 3}, {t: 34000, f: 3}, {t: 44000, f: 3}, {t: 54000, f: 3}, {t: 64000, f: 3}, {t: 74000, f: 3}, {t: 84000, f: 3}, {t: 94000, f: 3}},
+		},
+	}
+	// The first replica is followed; at its gap the second one fills from 42000 and has a gap itself, so the third
+	// one takes over from 54000; after their gaps the first and second replicas stay within the penalty.
+	expected := []sample{
+		{t: 10000, f: 1}, {t: 20000, f: 1}, {t: 30000, f: 1}, {t: 42000, f: 2}, {t: 54000, f: 3}, {t: 64000, f: 3},
+		{t: 74000, f: 3}, {t: 84000, f: 3}, {t: 94000, f: 3},
+	}
+
+	set := NewSeriesSet(&mockedSeriesSet{series: input}, "", AlgorithmPenalty)
+	testutil.Assert(t, set.Next())
+	testutil.Equals(t, expected, expandSeries(t, set.At().Iterator(nil)))
+	testutil.Assert(t, !set.Next())
+	testutil.Ok(t, set.Err())
 }
 
 func TestDedupSeriesIterator_NativeHistograms(t *testing.T) {

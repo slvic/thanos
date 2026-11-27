@@ -213,7 +213,9 @@ func (s *dedupSeries) Iterator(_ chunkenc.Iterator) chunkenc.Iterator {
 		} else {
 			replicaIter = noopAdjustableSeriesIterator{Iterator: o.Iterator(nil)}
 		}
-		it = newDedupSeriesIterator(it, replicaIter)
+		d := newDedupSeriesIterator(it, replicaIter)
+		d.backfillGaps = true
+		it = d
 	}
 
 	return it
@@ -288,6 +290,19 @@ type dedupSeriesIterator struct {
 
 	penA, penB int64
 	useA       bool
+
+	// backfillGaps makes a gap of the current replica filled by the other replica from the gap start, not after
+	// the penalty (https://github.com/thanos-io/thanos/issues/981): when a replica goes away (a Prometheus rollout),
+	// the penalty used to drop the other replica's samples, and rate() over short windows dropped by up to a half.
+	// A gap is the current replica's next sample being later than two of its intervals. The end of the current
+	// replica's data is not a gap: at the end of a range (a live query, a query-frontend split) both replicas end
+	// within the last scrape interval, and the other replica's trailing sample would change the cadence of the last
+	// window and move the last point of rate() by up to a quarter; so after the end the other replica is taken no
+	// closer than one interval, as if it went on at its own cadence.
+	// Set on the query path only; the compactor's chunk merger keeps the historical behavior.
+	backfillGaps bool
+	// interval is the last delta between two consecutive samples taken from the same replica; 0 while unknown.
+	interval int64
 }
 
 func newDedupSeriesIterator(a, b adjustableSeriesIterator) *dedupSeriesIterator {
@@ -315,17 +330,33 @@ func (it *dedupSeriesIterator) Next() chunkenc.ValueType {
 	}()
 
 	// Advance both iterators to at least the next highest timestamp plus the potential penalty.
+	// With backfillGaps the other replica is advanced only by a quarter of the interval, so its samples within the
+	// penalty are still there if the current replica has a gap. A quarter is a measured compromise: a larger step
+	// skips the other replica's nearest sample, a smaller one lets in samples that shrink the average interval PromQL
+	// extrapolates rate() with (see TestDedupRateWhenReplicaIsGone).
+	penA, penB := it.penA, it.penB
+	backfill := it.backfillGaps && it.interval > 0
+	if backfill {
+		penA, penB = min(penA, it.interval/4), min(penB, it.interval/4)
+	}
 	if it.aval != chunkenc.ValNone {
-		it.aval = it.a.Seek(it.lastT + 1 + it.penA)
+		it.aval = it.a.Seek(it.lastT + 1 + penA)
 	}
 	if it.bval != chunkenc.ValNone {
-		it.bval = it.b.Seek(it.lastT + 1 + it.penB)
+		it.bval = it.b.Seek(it.lastT + 1 + penB)
 	}
 
 	// Handle basic cases where one iterator is exhausted before the other.
 	if it.aval == chunkenc.ValNone {
 		it.useA = false
 		if it.bval != chunkenc.ValNone {
+			if backfill && lastUseA && it.b.AtT() < it.lastT+it.interval {
+				// The current replica's data ended: not a gap to fill from the start, see backfillGaps.
+				if it.bval = it.b.Seek(it.lastT + it.interval); it.bval == chunkenc.ValNone {
+					return it.bval
+				}
+			}
+			it.observeInterval(lastUseA, it.b.AtT())
 			it.lastT = it.b.AtT()
 			it.lastIter = it.b
 			it.penB = 0
@@ -334,6 +365,12 @@ func (it *dedupSeriesIterator) Next() chunkenc.ValueType {
 	}
 	if it.bval == chunkenc.ValNone {
 		it.useA = true
+		if backfill && !lastUseA && it.a.AtT() < it.lastT+it.interval {
+			if it.aval = it.a.Seek(it.lastT + it.interval); it.aval == chunkenc.ValNone {
+				return it.aval
+			}
+		}
+		it.observeInterval(lastUseA, it.a.AtT())
 		it.lastT = it.a.AtT()
 		it.lastIter = it.a
 		it.penA = 0
@@ -347,6 +384,22 @@ func (it *dedupSeriesIterator) Next() chunkenc.ValueType {
 	tb := it.b.AtT()
 
 	it.useA = ta <= tb
+	if backfill {
+		// The other replica's sample lies within its penalty: take it only if the current replica has a gap,
+		// i.e. its next sample is later than two of its intervals. Otherwise stay, as without backfillGaps.
+		gap := 2 * it.interval
+		if lastUseA && !it.useA && tb < it.lastT+it.penB && ta <= it.lastT+gap {
+			it.useA = true
+		}
+		if !lastUseA && it.useA && ta < it.lastT+it.penA && tb <= it.lastT+gap {
+			it.useA = false
+		}
+	}
+	if it.useA {
+		it.observeInterval(lastUseA, ta)
+	} else {
+		it.observeInterval(lastUseA, tb)
+	}
 
 	// For the series we didn't pick, add a penalty twice as high as the delta of the last two
 	// samples to the next seek against it.
@@ -378,6 +431,13 @@ func (it *dedupSeriesIterator) Next() chunkenc.ValueType {
 	it.lastT = tb
 	it.lastIter = it.b
 	return it.bval
+}
+
+// observeInterval remembers the delta to the picked sample when it comes from the same replica as the last one.
+func (it *dedupSeriesIterator) observeInterval(lastUseA bool, t int64) {
+	if it.lastT != math.MinInt64 && it.useA == lastUseA && t > it.lastT {
+		it.interval = t - it.lastT
+	}
 }
 
 func (it *dedupSeriesIterator) lastFloatVal() (float64, bool) {
