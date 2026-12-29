@@ -805,6 +805,22 @@ func TestDedupSeriesSet_Chain(t *testing.T) {
 	}
 }
 
+// The first sample has no previous counter value to adjust against, regardless
+// of which replica appears first in the series set.
+func TestDedupSeriesIterator_FirstCounterSample(t *testing.T) {
+	early := series{samples: []sample{{t: 15000, f: 115}, {t: 45000, f: 145}}}
+	late := series{samples: []sample{{t: 30000, f: 130}, {t: 60000, f: 160}}}
+
+	for _, replicas := range [][]storage.Series{{early, late}, {late, early}} {
+		it := newDedupSeries(labels.EmptyLabels(), replicas, "rate").Iterator(nil)
+		testutil.Equals(t, chunkenc.ValFloat, it.Next())
+		ts, v := it.At()
+		testutil.Equals(t, int64(15000), ts)
+		testutil.Equals(t, 115.0, v)
+		testutil.Ok(t, it.Err())
+	}
+}
+
 func TestDedupSeriesIterator(t *testing.T) {
 	// The deltas between timestamps should be at least 10000 to not be affected
 	// by the initial penalty of 5000, that will cause the second iterator to seek

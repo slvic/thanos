@@ -14,6 +14,8 @@ We use *breaking :warning:* to mark changes that are not backward compatible (re
 
 ### Fixed
 
+- [#9034](https://github.com/thanos-io/thanos/issues/9034) Query: Preserve the first counter sample during penalty deduplication to avoid underestimating `rate()` when the second replica has the earliest sample.
+
 ### Changed
 
 ## [v0.43.0-rc.0](https://github.com/thanos-io/thanos/tree/release-0.43) - 2026 12 26 (in progress)

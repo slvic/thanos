@@ -1294,6 +1294,51 @@ func storeSeriesResponse(t testing.TB, lset labels.Labels, smplChunks ...[]sampl
 	return storepb.NewSeriesResponse(&s)
 }
 
+// The first chunk starts earlier, but its first sample inside (10s, 70s]
+// comes second. The counter grows by one per second from t=15s.
+func TestQuerier_DedupFirstCounterSample(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a, b []sample
+		want float64
+	}{
+		{
+			name: "steady counter",
+			a:    []sample{{t: 0, v: 100}, {t: 30000, v: 130}, {t: 60000, v: 160}},
+			b:    []sample{{t: 15000, v: 115}, {t: 45000, v: 145}},
+			want: 1,
+		},
+		{
+			name: "first sample is zero",
+			a:    []sample{{t: 0, v: 0}, {t: 30000, v: 15}, {t: 60000, v: 45}},
+			b:    []sample{{t: 15000, v: 0}, {t: 45000, v: 30}},
+			want: 55.0 / 60, // rate cannot extrapolate below zero for the first 5s.
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replica := func(id string, samples []sample) *testStoreServer {
+				ls := labels.FromStrings("__name__", "requests_total", "replica", id)
+				return &testStoreServer{resps: []*storepb.SeriesResponse{storeSeriesResponse(t, ls, samples)}}
+			}
+			proxy := newProxyStore(replica("a", tc.a), replica("b", tc.b))
+			timeout := 5 * time.Second
+			q := NewQueryableCreator(nil, nil, proxy, 2, timeout, dedup.AlgorithmPenalty, 1)(
+				true, []string{"replica"}, nil, 0, false, false, nil, NoopSeriesStatsReporter,
+			)
+			e := promql.NewEngine(promql.EngineOpts{MaxSamples: math.MaxInt32, Timeout: timeout})
+			qry, err := e.NewInstantQuery(t.Context(), q, promql.NewPrometheusQueryOpts(false, 0, nil), "rate(requests_total[1m])", time.Unix(70, 0))
+			testutil.Ok(t, err)
+			defer qry.Close()
+			res := qry.Exec(t.Context())
+			testutil.Ok(t, res.Err)
+			vec, err := res.Vector()
+			testutil.Ok(t, err)
+			testutil.Equals(t, 1, len(vec))
+			testutil.Assert(t, math.Abs(vec[0].F-tc.want) < 1e-12, "expected rate %v, got %v", tc.want, vec[0].F)
+		})
+	}
+}
+
 func TestMaxResolutionFromSelectHints(t *testing.T) {
 	twoMinRange := int64(2 * 60 * 1000)
 	for _, tc := range []struct {
